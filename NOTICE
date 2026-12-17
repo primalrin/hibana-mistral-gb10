@@ -1,0 +1,4 @@
+Hibana-Mistral-GB10
+route.cu adapts the routing step of Hibana by the Hibana contributors (Apache-2.0):
+https://github.com/sharar-project/hibana/blob/9d1facccbca80926c636a19de748d28b0c59452f/hibana/kernels/csrc/nemotron_moe.cu#L324-L364
+Modifications are described in route.cu. No model weights or other Hibana kernels are included.

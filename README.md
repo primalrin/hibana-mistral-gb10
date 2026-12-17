@@ -1,0 +1,75 @@
+# Hibana × Mistral · GB10
+
+**Can one NVIDIA GB10 serve Mistral 5 Nano at interactive speed for four people at once?**
+
+This independent project ports pieces of [Hibana](https://github.com/sharar-project/hibana) to [OpenUncensored / NemoChonk Nano 95B A7B Uncensored](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored), targeting ASUS Ascent GX10 and DGX Spark. Start with one CUDA kernel, no weights, and a CPU oracle. Then measure a running server with the same prompts at 1, 2 and 4 concurrent requests.
+
+> **Kernel prototype.** This repository does not load the 95B checkpoint or generate text yet. The server benchmark is a standalone client. No NemoChonk tokens/s result is claimed.
+
+[Run the kernel](#run-the-kernel) · [Benchmark a server](#benchmark-a-server) · [Report hardware results](https://github.com/primalrin/hibana-mistral-gb10/issues/new?template=hardware.md) · [Apache 2.0](LICENSE)
+
+## Run the kernel
+
+On a GB10 with CUDA Toolkit 13.0, a compatible C++ compiler and space for a CUDA context:
+
+```bash
+git clone https://github.com/primalrin/hibana-mistral-gb10.git
+cd hibana-mistral-gb10
+nvcc -O3 -arch=sm_121 -std=c++17 check.cu -o check
+./check
+```
+
+Use `-arch=sm_89` for Ada. The final line should read `PASS: CPU vs both CUDA implementations`. A mismatch exits nonzero. No Python, PyTorch or running server required.
+
+### What happens in one warp?
+
+Each token has 512 expert scores. Instead of sorting the entire row, 32 lanes each hold 16 candidates. They vote for one winner, remove it and repeat until they have ten. The kernel writes only ten IDs and ten weights per row.
+
+[route.cu](route.cu) adapts [Hibana’s Nemotron router](NOTICE) to the [pinned configuration](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/blob/ebe02149e9b716be26b00563031bbeed35c69ba2/params.json). For finite FP32 inputs it ranks `sigmoid(logit) + bias`, breaking ties by lower ID. It normalizes the **unbiased** selected probabilities and multiplies by 3.16. If all selected probabilities underflow to zero, it returns zero weights. The shared expert is separate. This is a working interpretation of the config; checkpoint parity is still open.
+
+### Try the real gate without downloading 63 GB
+
+Read the [model license](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/blob/ebe02149e9b716be26b00563031bbeed35c69ba2/LICENSE.md) first. It is separate from the code license and includes commercial and model-serving conditions. No weights are distributed here.
+
+```bash
+python -m pip install numpy
+python probe.py   # optional: add --cuda with CuPy installed
+```
+
+The probe reads two HTTPS ranges from revision `ebe02149`, checks SHA-256, expands the BF16 `layers.5.gate.weight` matrix (512 × 3072) and applies the FP32 router bias. On GX10 CPU, four synthetic hidden states produced ten distinct experts each with weights summing to 3.16 per row. This tests the checkpoint layout and routing invariants, not reference-model parity.
+
+### First measurements · microseconds per launch, lower is better
+
+| Synthetic rows | Block reduction | Warp selection |
+| ---: | ---: | ---: |
+| 1 | 10.218 | 7.654 |
+| 2 | 8.352 | 7.567 |
+| 4 | 9.399 | 8.415 |
+| 16 | 9.535 | 7.701 |
+
+RTX 4070 SUPER, Windows, CUDA 13.0, `sm_89`. One run of [check.cu](check.cu): 12 cases per shape including ties, exact IDs and absolute weight error below 2e-6 against CPU. CUDA events, 100 warmups per implementation, median of nine groups of 1,000 launches on the last case. The baseline is our simple 512-thread CUDA tree, **not** upstream Hibana or vLLM. Host launch overhead and clocks can dominate these small timings. Four rows do not simulate four complete chat requests.
+
+**GB10 status:** compiled for `sm_121`; on a shared GX10 the first allocation failed with CUDA out-of-memory while another model was resident. No GB10 timing yet. A clean run on an idle machine is the most useful contribution right now.
+
+## Benchmark a server
+
+Python 3.10+, standard library only. Use an existing unauthenticated OpenAI-compatible chat endpoint you control. Replace `SERVED_MODEL_ID` with its model name.
+
+```bash
+python bench.py --base-url http://127.0.0.1:8888/v1 --model SERVED_MODEL_ID --max-tokens 512 --repeats 3 > results.json
+```
+
+One warmup, then three synchronized batches at each width. Distinct prompts, temperature zero, non-streaming. JSON records actual usage, finish reasons and latencies without saving replies. **Aggregate tok/s = total completion tokens / time from first request start to last response end**, including HTTP, queueing and prefill. The summary takes the median across batches. Compare like-for-like setups and check early stops.
+
+The [Qwen3.8 Flash Next v1.4.0 recipe](https://github.com/prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast) reports **337.4 tok/s total across four requests** on one Spark. That is a reference point for the project, not a result of this client. For a meaningful comparison, rerun both servers with identical settings and report task quality alongside throughput.
+
+## Where to contribute
+
+1. **Validate routing.** Compare IDs and normalized weights on real layer inputs against the reference runtime, especially near the tenth-place boundary. Report the first disagreement before optimizing further.
+2. **Load one routed layer.** Verify packed MXFP4 experts, latent projections, clamped squared ReLU and the shared branch against reference outputs.
+3. **Reach greedy decode.** Add Gated DeltaProduct state, sparse attention and residual handling. Compare logits before enabling MTP or graph capture.
+4. **Measure serving.** Publish reproducible single-user latency and four-request throughput with memory and quality checks.
+
+For CPU tests run `python -m pip install numpy` then `python -m unittest -v`. For an optional Python GPU cross-check install a compatible CuPy build (`cupy-cuda13x` on the tested CUDA 13 system) and run `python router.py`. That script compares with eager CuPy full sorting, a different baseline from the table.
+
+Please include the commit, GPU, driver, toolkit and commands with results. Keep model weights, secrets and private prompts out of issues and patches. See [NOTICE](NOTICE) for upstream attribution. This project is independent of Mistral AI, NVIDIA and the Hibana maintainers.
