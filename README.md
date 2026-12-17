@@ -12,7 +12,19 @@ This independent project ports pieces of [Hibana](https://github.com/sharar-proj
 
 ## Decode on one GX10
 
-**143.02 tokens/s total across four sequences with INT8 and one-token MTP.** Mixed INT4 reaches 151.86 but changes substantially more predictions. Both keep the checkpoint’s packed MXFP4 experts, recurrent Gated DeltaProduct, short-context causal MQA and CUDA Graphs.
+**How many tokens should Nano draft?** On the same short arithmetic prompts, three drafts helped one or two INT8 sequences, but one draft won at four. [New depth sweep](gx10-multi.jsonl), aggregate decode tokens/s:
+
+| INT8 sequences | Plain | 1 draft | 2 drafts | 3 drafts |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 38.98 | 54.99 | 58.50 | **64.90** |
+| 2 | 67.97 | 91.58 | 92.23 | **98.91** |
+| 4 | 122.02 | **144.27** | 137.41 | 135.08 |
+
+All exact runs matched their own greedy baseline. Mixed INT4 at four sequences reached **154.89** with one exact draft. Relaxing acceptance with two drafts gave **167.34**, but changed all four sequences. On a [four-sentence translation check](gx10-translation.jsonl) the same relaxed mode was slower than plain mixed INT4 and changed two final strings. [Commands and tradeoffs](NATIVE.md#multi-token-verification).
+
+### Earlier paired run
+
+Both precision modes keep the checkpoint’s packed MXFP4 experts, recurrent Gated DeltaProduct, short-context causal MQA and CUDA Graphs.
 
 | Dense weights | 1 sequence | 2 sequences | 4 sequences |
 | --- | ---: | ---: | ---: |

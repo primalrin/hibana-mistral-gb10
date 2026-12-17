@@ -1,15 +1,19 @@
-"""One-token Nano MTP draft, two-position greedy target verification."""
+"""Recursive Nano MTP draft with joint verification and per-row prefix commit."""
 import time
 import numpy as np
 from native import Decoder, kernels
 
 
 class Pair(Decoder):
-    def __init__(self, cp, weights, batch, limit, dp4a=False):
+    def __init__(self, cp, weights, batch, limit, dp4a=False, *, depth=1):
+        if depth not in (1, 2, 3):
+            raise ValueError('expected 1 to 3 proposals')
+        self.depth = depth
+        self.steps = depth + 1
         self.rows = batch
         self.mask = cp.zeros(batch, cp.int32)
         self.commits = []
-        super().__init__(cp, weights, batch, limit, paired=True, dp4a=dp4a)
+        super().__init__(cp, weights, batch, limit, steps=self.steps, dp4a=dp4a)
         stream = cp.cuda.get_current_stream()
         stream.begin_capture()
         for fn, args in self.commits:
@@ -17,33 +21,31 @@ class Pair(Decoder):
         self.commit = stream.end_capture()
 
     def launch(self, name, grid, threads, *args):
-        # Dense and expert layers see both time steps together. Only recurrent
+        # Dense and expert layers see all time steps together. Only recurrent
         # operations must serialize; keep the prefix state until verification.
         if name not in ('conv', 'gdp'):
             return super().launch(name, grid, threads, *args)
         b = self.rows
         state_i = 2 if name == 'conv' else 7
-        state = args[state_i].reshape(2, b, -1)
+        state = args[state_i].reshape(self.steps, b, -1)
         width = state.shape[2]
-        for t in (0, 1):
+        for t in range(self.steps):
             part = list(args)
             for i in ([0] if name == 'conv' else [0, 1, 2, 3, 4, 8, 9]):
                 part[i] = args[i][t*b:(t+1)*b]
             part[state_i] = state[t]
             if t:
-                for reverse in (False, True):
-                    super().launch('copy_rows', ((width+255)//256, b), 256,
-                                   state[int(reverse)], state[int(not reverse)], self.mask, width, not reverse)
-                    if reverse:
-                        self.commits.append(self.calls.pop())
-            super().launch(name, (grid[0], grid[1]//2), threads, *part)
+                super().launch('copy_rows', ((width+255)//256, b), 256, state[t-1], state[t], width)
+            super().launch(name, (grid[0], grid[1]//self.steps), threads, *part)
+        super().launch('commit_rows', ((width+255)//256, b), 256, state, self.mask, width)
+        self.commits.append(self.calls.pop())
 
     def mqa(self, qkv, limit):
         b = self.rows
         q, k, v = qkv
         cache = self.cp.empty((b, limit*512), self.cp.float32)
         y = self.temp(4096)
-        for start in (0, b):
+        for start in range(0, self.batch, b):
             self.launch('append_rows', (b,), 256, k[start:], v[start:], cache, self.pos[start:], limit)
             self.launch('attend_rows', (b*16,), 256, q[start:], cache, self.pos[start:], limit, y[start:])
         return y
@@ -54,8 +56,18 @@ class Pair(Decoder):
     def verify(self, ids, proposal, positions, predict=True):
         if positions.min() < 0 or positions.max()+1 >= self.remaining:
             raise ValueError('paired cache exhausted')
-        self.pos.set(np.concatenate((positions, positions+1)).astype(np.int32))
-        return Decoder.step_unchecked(self, np.concatenate((ids, proposal)), predict)
+        # Padded suffixes may reuse the last slot only after all useful
+        # positions have attended. They are never committed to a live row.
+        pos = positions + np.arange(self.steps, dtype=np.int32)[:, None]
+        self.pos.set(np.minimum(pos, self.remaining-1).astype(np.int32).ravel())
+        return Decoder.step_unchecked(self, np.concatenate((ids, np.ravel(proposal))), predict)
+
+    def close(self, margin):
+        n = self.depth*self.rows
+        ok = self.cp.empty(n, self.cp.int32)
+        self.module.get_function('close_rank')((n,), (256,),
+            (self.logits, self.ids[self.rows:], ok, np.float32(margin)))
+        return ok.get().reshape(self.depth, self.rows)
 
 
 class Draft(Decoder):
@@ -101,54 +113,84 @@ class Draft(Decoder):
         return self.step_unchecked(ids, predict)
 
 
-def append_verified(results, proposal, target, cap):
-    b = len(results)
+def verify_prefix(results, guesses, target, cap, close=None):
+    """Consume only a contiguous prefix and a bonus or correction per live row."""
+    depth, b = guesses.shape
     accepted = np.zeros(b, np.int32)
+    eligible = np.zeros(depth, np.int32)
+    soft = 0
     for i, row in enumerate(results):
         if row[-1] == 2 or len(row) >= cap:
             continue
-        row.append(int(target[i]))
-        if row[-1] == proposal[i] and row[-1] != 2 and len(row) < cap:
-            accepted[i] = 1
-            row.append(int(target[b+i]))
-    return accepted
+        for j in range(depth+1):
+            best = int(target[j, i])
+            if j == depth or len(row)+1 == cap or best == 2:
+                row.append(best)
+                break
+            eligible[j] += 1
+            guess = int(guesses[j, i])
+            if best != guess:
+                if close is None or min(best, guess) < 1000 or not close[j, i]:
+                    row.append(best)
+                    break
+                soft += 1
+            row.append(guess)
+            accepted[i] += 1
+    return accepted, eligible, soft
 
 
-def speculative_generate(model, draft, prompts, tokens):
-    b = model.rows
+def append_verified(results, proposal, target, cap):
+    return verify_prefix(results, np.asarray(proposal)[None, :], np.reshape(target, (2,-1)), cap)[0]
+
+
+def speculative_generate(model, draft, prompts, tokens, margin=0.0):
+    b, depth = model.rows, model.depth
     n = len(prompts[0])
-    if n+tokens > model.remaining or tokens < 1 or len(prompts) != b:
+    if not n or n+tokens > min(model.remaining, draft.remaining) or tokens < 1 or len(prompts) != b:
         raise ValueError('invalid generation dimensions')
+    if not np.isfinite(margin) or not 0 <= margin <= np.finfo(np.float32).max:
+        raise ValueError('invalid logit margin')
     positions = np.zeros(b, np.int32)
     start = time.perf_counter()
     for j, row in enumerate(zip(*prompts, strict=True)):
         ids = np.asarray(row, np.int32)
         if j:
             draft.propose(ids, model.hidden[:b], positions-1, False)
-        best = model.verify(ids, ids, positions, j == n-1)
+        best = model.verify(ids, np.tile(ids, depth), positions, j == n-1)
         positions += 1
     first = time.perf_counter()
     results = [[int(t)] for t in best[:b]]
     source = model.hidden[:b]
-    accepted = attempts = rounds = 0
+    attempts = rounds = soft = 0
+    accepted = np.zeros(depth, np.int64)
+    eligible = np.zeros(depth, np.int64)
     while True:
         live = np.array([r[-1] != 2 and len(r) < tokens for r in results])
         if not live.any():
             break
         positions[~live] = 1
         ids = np.array([r[-1] for r in results], np.int32)
-        guess = draft.propose(ids, source, positions-1)
-        target = model.verify(ids, guess, positions)
-        mask = append_verified(results, guess, target, tokens)
-        accepted += int(mask.sum())
+        guesses = np.empty((depth,b), np.int32)
+        for j in range(depth):
+            guesses[j] = draft.propose(ids if not j else guesses[j-1], source if not j else draft.hidden,
+                                       positions-1+j)
+        target = model.verify(ids, guesses, positions).reshape(depth+1,b)
+        mask, reached, changed = verify_prefix(results, guesses, target, tokens,
+                                                model.close(margin) if margin else None)
+        eligible += reached
+        accepted += (mask > np.arange(depth)[:, None]).sum(axis=1)
+        soft += changed
         attempts += int(live.sum())
         rounds += 1
         if mask.any():
             model.mask.set(mask)
             model.commit.launch()
-            # Rejected lanes overwrite this speculative draft KV next round.
-            draft.propose(guess, model.hidden[:b], positions, False)
-            source = model.cp.where(model.mask[:, None], model.hidden[b:], model.hidden[:b])
+            # Repair draft KV with true target features. Shorter rows will
+            # overwrite their rejected suffix before it can be attended to.
+            for j in range(int(mask.max())):
+                draft.propose(guesses[j], model.hidden[j*b:(j+1)*b],
+                              np.minimum(positions+j, draft.remaining-1), False)
+            source = model.hidden[model.mask*b + model.cp.arange(b)]
         else:
             source = model.hidden[:b]
         positions += 1 + mask
@@ -157,4 +199,6 @@ def speculative_generate(model, draft, prompts, tokens):
     count = sum(len(r)-1 for r in results)
     return dict(prompt_tokens_per_row=n, prefill_to_first_s=first-start, decode_s=elapsed,
                 decode_tokens=count, decode_tok_s=count/elapsed if count else None, ids=results,
-                rounds=rounds, live_proposals=attempts, extra_tokens=accepted)
+                rounds=rounds, live_proposals=attempts, extra_tokens=int(accepted.sum()),
+                accepted_by_depth=accepted.tolist(), eligible_by_depth=eligible.tolist(),
+                soft_tokens=soft, depth=depth, margin=margin)

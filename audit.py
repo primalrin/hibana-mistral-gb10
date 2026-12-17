@@ -39,7 +39,36 @@ def audit(rows):
     assert groups and all(len(seq) == 4 for seq in groups.values())
 
 
+def audit_multi(name):
+    groups, baseline = {}, {}
+    for line in Path(__file__).with_name(name).read_text().splitlines():
+        r = json.loads(line)
+        key = r['precision'], r['batch']
+        config = (*key, r['depth'], r['margin'])
+        if 'trials' in r:
+            rates = groups.pop(config)
+            assert len(rates) == 1 + r['trials']
+            assert median(rates[1:]) == r['median_decode_tok_s']
+            print(name, *config, round(r['median_decode_tok_s'], 2))
+            continue
+        rates = groups.setdefault(config, [])
+        assert r['trial'] == len(rates) and r['warmup'] == (not rates)
+        count = sum(n-1 for n in r.get('lengths', [r['tokens']]*r['batch']))
+        assert count == r['decode_tokens'] and count/r['decode_s'] == r['decode_tok_s']
+        rates.append(r['decode_tok_s'])
+        if not r['depth']:
+            baseline.setdefault(key, r['ids_sha256'])
+        else:
+            assert count == r['live_proposals'] + sum(r['accepted_by_depth'])
+            assert all(a <= e for a,e in zip(r['accepted_by_depth'], r['eligible_by_depth'], strict=True))
+        if not r['margin']:
+            assert baseline[key] == r['ids_sha256'] and not r.get('soft_tokens')
+    assert baseline and not groups
+
+
 if __name__ == '__main__':
+    for filename in ('gx10-multi.jsonl', 'gx10-translation.jsonl'):
+        audit_multi(filename)
     data = json.loads(Path(__file__).with_name('gx10-pair.json').read_text())
     for key, rows in data.items():
         print(key)

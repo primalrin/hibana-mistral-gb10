@@ -204,13 +204,13 @@ def kernels(cp):
 
 class Decoder:
     """Compile a fixed-address launch list. Graphs and eager mode use the same list."""
-    def __init__(self, cp, weights, batch, limit, graph=True, *, paired=False, dp4a=False):
+    def __init__(self, cp, weights, batch, limit, graph=True, *, steps=1, dp4a=False):
         if batch not in (1, 2, 4) or not 1 <= limit <= 2048:
             raise ValueError('unsupported batch or sequence length')
         self.cp, self.batch, self.w = cp, batch, weights
         self.dp4a = dp4a
-        if paired:
-            batch *= 2
+        if steps != 1:
+            batch *= steps
             self.batch = batch
         self.remaining = limit
         self.module = kernels(cp)
@@ -233,7 +233,7 @@ class Decoder:
                 self.write(f + 'ffn', self.dense(mlp + 'w2', y), routed)
         x = self.norm('wide_residual_readout.read_logit', 'norm.weight')
         self.hidden = x
-        if not paired:
+        if steps == 1:
             self.launch('advance', (1,), batch, self.pos)
         self.logits = self.dense('output', x)
         self.head = self.calls.pop()  # No need to unembed intermediate prompt tokens.
@@ -391,8 +391,12 @@ def main():
     ap.add_argument('--check', action='store_true', help='validate tensor metadata and show prompt IDs only')
     ap.add_argument('--int8', action='store_true', help='lossy rowwise INT8 dense weights')
     ap.add_argument('--int4', action='store_true', help='experimental mixed W4A8 and INT8 dense layers')
-    ap.add_argument('--mtp', action='store_true', help='verify one greedy draft token per round')
+    ap.add_argument('--mtp', action='store_true', help='enable greedy speculative verification')
+    ap.add_argument('--depth', type=int, choices=[1,2,3], default=1)
+    ap.add_argument('--margin', type=float, default=0., help='opt in to approximate top-3 acceptance by logit gap')
     args = ap.parse_args()
+    if not math.isfinite(args.margin) or args.margin < 0 or (not args.mtp and (args.depth != 1 or args.margin)):
+        ap.error('depth and nonnegative finite margin require --mtp')
     if args.int4 and args.int8 or args.mtp and (args.eager or not (args.int8 or args.int4)):
         ap.error('choose one weight format; MTP requires graphs and --int8 or --int4')
     tok = Tekken(args.model / 'tekken.json')
@@ -416,9 +420,9 @@ def main():
     with cp.cuda.Stream(non_blocking=True):
         if args.mtp:
             from speculate import Pair, Draft, speculative_generate
-            model = Pair(cp, weights, args.batch, limit)
+            model = Pair(cp, weights, args.batch, limit, depth=args.depth)
             draft = Draft(cp, weights, args.batch, limit)
-            result = speculative_generate(model, draft, prompts, args.tokens)
+            result = speculative_generate(model, draft, prompts, args.tokens, margin=args.margin)
         else:
             model = Decoder(cp, weights, args.batch, limit, graph=not args.eager)
             result = generate(model, prompts, args.tokens)

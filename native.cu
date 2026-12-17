@@ -56,6 +56,10 @@ DENSE(1)
 DENSE(2)
 DENSE(4)
 DENSE(8)
+DENSE(3)
+DENSE(6)
+DENSE(12)
+DENSE(16)
 // Optional symmetric weight-only quantization, one FP32 scale per output row.
 extern "C" __global__ void pack8(const bf *w, signed char *q, float *sc, int cols) {
     int r = blockIdx.x, t = threadIdx.x;
@@ -94,6 +98,10 @@ QD(1)
 QD(2)
 QD(4)
 QD(8)
+QD(3)
+QD(6)
+QD(12)
+QD(16)
 extern "C" __global__ void wide_read(const float *s, const bf *logit, const bf *gain, float *out) {
     int b = blockIdx.x;
     s += b * 9216;
@@ -251,10 +259,33 @@ extern "C" __global__ void attend_rows(const float *q, const float *cache, const
 }
 extern "C" __global__ void advance(int *pos) { ++pos[threadIdx.x]; }
 
-// Speculative lanes store state after the first and second token separately.
-extern "C" __global__ void copy_rows(const float *src, float *dst, const int *mask, int width, int always) {
+// Gather the last verified recurrent state independently for each sequence.
+extern "C" __global__ void commit_rows(float *states, const int *accepted, int width) {
+    int b=blockIdx.y, j=blockIdx.x*256+threadIdx.x, step=accepted[b];
+    if (step && j<width) states[b*width+j]=states[(step*gridDim.y+b)*width+j];
+}
+// Soft mode: require top three (including ties at the cutoff conservatively)
+// and a bounded gap. Never substitute EOS or other special tokens.
+extern "C" __global__ void close_rank(const float *z, const int *ids, int *ok, float margin) {
+    int i=blockIdx.x, t=threadIdx.x, id=ids[i];
+    z+=i*262144;
+    float val=z[id], m=val;
+    int above=0;
+    for(int j=t;j<262144;j+=256) {
+        m=fmaxf(m,z[j]);
+        above+=(z[j]>=val && j!=id);
+    }
+    __shared__ int reject;
+    if(!t) reject=0;
+    __syncthreads();
+    if(m-val>margin) atomicExch(&reject,1);
+    float count=block_sum(float(above));
+    __syncthreads();
+    if(!t) ok[i]=!reject && count<3;
+}
+extern "C" __global__ void copy_rows(const float *src, float *dst, int width) {
     int b=blockIdx.y, j=blockIdx.x*256+threadIdx.x;
-    if (j<width && (always || mask[b])) dst[b*width+j]=src[b*width+j];
+    if (j<width) dst[b*width+j]=src[b*width+j];
 }
 extern "C" __global__ void rms_add(const float *x, const float *a, const float *b,
                                     const bf *gain, float *out, int adds, int stride) {
@@ -305,6 +336,10 @@ DOTS(1)
 DOTS(2)
 DOTS(4)
 DOTS(8)
+DOTS(3)
+DOTS(6)
+DOTS(12)
+DOTS(16)
 
 // Symmetric groups of 64. Each byte holds two weights four columns apart.
 extern "C" __global__ void pack4(const bf *w, byte *q, float *s) {
@@ -343,3 +378,7 @@ NIB(1)
 NIB(2)
 NIB(4)
 NIB(8)
+NIB(3)
+NIB(6)
+NIB(12)
+NIB(16)

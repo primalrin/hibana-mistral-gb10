@@ -52,6 +52,22 @@ python audit.py  # check the published extract, no GPU required
 
 In [the extract](gx10-pair.json), `short/q8` and `short/q4` correspond to the commands above. `pair/runs` is an earlier untiled run; `tile/tiled` uses tiled expert launches and the full draft vocabulary; `tile/four` is the first mixed INT4 run. Trial 0 is warmup. IDs are replaced with SHA-256 of Python `json.dumps(ids).encode()`; answers exclude reasoning. `isolated_ms` uses CUDA events around 20 graph replays per kernel family on populated buffers. These timings are diagnostic, not additive. The oracle separately implements the short text forward pass in NumPy; it checks our mathematical interpretation, not the vendor's exact numerical path.
 
+## Multi-token verification
+
+```bash
+python native.py "$MODEL" --prompt 'What is 2+2?' --tokens 64 --int8 --mtp --depth 3
+python bench_multi.py "$MODEL" --batches 4 1 2 --margin 0.5
+python bench_multi.py "$MODEL" --batches 4 --margin 0.5 --int4
+python bench_multi.py "$MODEL" --translation --tokens 448 --trials 1 --batches 4 --depths 2 --margin 0.5 --int4
+python bench_multi.py "$MODEL" --translation --tokens 448 --trials 1 --batches 4 --depths 1 3 --margin 0.5
+```
+
+`--depth 1` is the default. Depths 2 and 3 recursively feed the draft's normalized hidden vector into the same MTP layer. The target evaluates up to four positions together. For each sequence we commit the recurrent state at the last accepted input, repair draft KV from target features, and overwrite rejected suffixes on the next step. At four INT8 sequences going from one to three drafts cut target passes from 35 to 22, but raised positions evaluated from 280 to 352, plus more draft work. Fewer passes did not mean less time.
+
+`--margin 0` requires greedy agreement. A positive margin permits an alternative ordinary token only if at most two other logits equal or exceed its score and its gap from the best is within the margin. Neither side of a substitution may be a special token. This is approximate decoding, not distribution-preserving sampling. The benchmark always runs plain and exact first and checks every ID. It uses a 65,536-entry draft head by default, unlike the full-vocabulary CLI. `accepted_by_depth` counts extra tokens earned at each step; `eligible_by_depth` excludes dead rows, exhausted budgets, target EOS and positions after rejection. `first_mismatch` is zero-based, including reasoning.
+
+[Arithmetic](gx10-multi.jsonl): one warmup, three timed runs per configuration, 64 tokens per row including the first untimed prediction. [Translation](gx10-translation.jsonl): one warmup and **one** measured run, equal 18-token prompts, independent EOS, final text only. Mixed INT4 soft depth 2 changed «Он открыл дверь.» to «Он открыл дверь, толкнув её.» and «Скоро рассветёт.» to «Скоро рассветет.». These are string differences, not evidence that one translation is better. Compare time to finish as well as tokens/s: reasoning length varies. Run `python audit.py` to check both logs.
+
 ## Checks and boundaries
 
 ```bash
