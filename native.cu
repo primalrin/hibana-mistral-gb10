@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+// Nano decoder. One batch row is one sequence; head and channel dimensions
+// are fixed by the checkpoint. All state, sums and activations are FP32.
+using bf = unsigned short;
+using byte = unsigned char;
+__device__ float f32(bf x) { return __uint_as_float(unsigned(x) << 16); }
+__device__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ float act(float x) {
+    float y = x > 0 ? 16.f * tanhf(x / 16.f) : 0.f;
+    return y * y;
+}
+__device__ float warp_sum(float x) {
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffff, x, d);
+    return x;
+}
+__device__ float block_sum(float x) {
+    __shared__ float sums[32];
+    int t = threadIdx.x;
+    x = warp_sum(x);
+    if (!(t % 32)) sums[t / 32] = x;
+    __syncthreads();
+    return warp_sum(t % 32 < blockDim.x / 32 ? sums[t % 32] : 0.f);
+}
+extern "C" __global__ void embed(const bf *table, const int *ids, float *streams) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
+    float x = f32(table[ids[b]*3072 + d]);
+    for (int i = 0; i < 3; ++i) streams[(b*3+i)*3072+d] = x;
+}
+// Broadcast each coalesced BF16 load across B independent input vectors.
+template<int B> __device__ void dense(const bf *w, const float *x, float *y,
+                                      int rows, int cols, int activate) {
+    int r = blockIdx.x * (blockDim.x/32) + threadIdx.x/32;
+    if (r >= rows) return;
+    float acc[B] = {};
+    for (int j = (threadIdx.x%32)*4; j < cols; j += 128) {
+        uint2 a = *reinterpret_cast<const uint2*>(w + r*cols+j);
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            float4 v = *reinterpret_cast<const float4*>(x + b*cols+j);
+            acc[b] += f32(a.x)*v.x + f32(a.x>>16)*v.y + f32(a.y)*v.z + f32(a.y>>16)*v.w;
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        float dot = warp_sum(acc[b]);
+        if (!(threadIdx.x%32)) y[b*rows+r] = activate ? act(dot) : dot;
+    }
+}
+#define DENSE(B) extern "C" __global__ void dense##B(const bf *w, const float *x, float *y, int m, int n, int a) { dense<B>(w,x,y,m,n,a); }
+DENSE(1)
+DENSE(2)
+DENSE(4)
+// Optional symmetric weight-only quantization, one FP32 scale per output row.
+extern "C" __global__ void pack8(const bf *w, signed char *q, float *sc, int cols) {
+    int r = blockIdx.x, t = threadIdx.x;
+    float m = 0.f;
+    for (int j=t; j<cols; j+=256) m = fmaxf(m, fabsf(f32(w[r*cols+j])));
+    for (int d=16; d; d>>=1) m = fmaxf(m, __shfl_xor_sync(0xffffffff,m,d));
+    __shared__ float maxima[8];
+    if (!(t%32)) maxima[t/32] = m;
+    __syncthreads();
+    for (int j=0; j<8; ++j) m = fmaxf(m, maxima[j]);
+    float scale = m > 0 ? m/127.f : 1.f;
+    if (!t) sc[r] = scale;
+    for (int j=t; j<cols; j+=256) q[r*cols+j] = __float2int_rn(f32(w[r*cols+j])/scale);
+}
+template<int B> __device__ void quant_dot(const char4 *w, const float *sc, const float4 *x,
+                                         float *y, int rows, int cols, int activate) {
+    int r = blockIdx.x*4 + threadIdx.x/32;
+    if (r >= rows) return;
+    float acc[B] = {};
+    for (int j=threadIdx.x%32; j<cols/4; j+=32) {
+        char4 a = w[r*(cols/4)+j];
+        #pragma unroll
+        for (int b=0; b<B; ++b) {
+            float4 v = x[b*(cols/4)+j];
+            acc[b] += a.x*v.x + a.y*v.y + a.z*v.z + a.w*v.w;
+        }
+    }
+    #pragma unroll
+    for (int b=0; b<B; ++b) {
+        float dot = warp_sum(acc[b])*sc[r];
+        if (!(threadIdx.x%32)) y[b*rows+r] = activate ? act(dot) : dot;
+    }
+}
+#define QD(B) extern "C" __global__ void qdense##B(const char4 *w, const float *s, const float4 *x, float *y, int m, int n, int a) { quant_dot<B>(w,s,x,y,m,n,a); }
+QD(1)
+QD(2)
+QD(4)
+extern "C" __global__ void wide_read(const float *s, const bf *logit, const bf *gain, float *out) {
+    int b = blockIdx.x;
+    s += b * 9216;
+    float a = sigmoid(f32(logit[0])), c = sigmoid(f32(logit[1])), d = sigmoid(f32(logit[2]));
+    float sum = 0.f, vals[12];
+    #pragma unroll
+    for (int j = 0; j < 12; ++j) {
+        int i = j*256 + threadIdx.x;
+        vals[j] = a*s[i] + c*s[3072+i] + d*s[6144+i];
+        sum += vals[j]*vals[j];
+    }
+    float inv = rsqrtf(block_sum(sum)/3072 + 1e-5f);
+    #pragma unroll
+    for (int j = 0; j < 12; ++j) {
+        int i = j*256 + threadIdx.x;
+        out[b*3072+i] = vals[j]*inv*f32(gain[i]);
+    }
+}
+extern "C" __global__ void wide_write(float *s, const bf *write, const bf *retain,
+                                       const float *x, const float *extra, int add) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x, b = blockIdx.y, j = b*3072+i;
+    float u = x[j] + (add ? extra[j] : 0.f);
+    for (int r = 0; r < 3; ++r) {
+        int k = (b*3+r)*3072+i;
+        s[k] = (1.f - .1f*sigmoid(-f32(retain[r])))*s[k] + 2.f*sigmoid(f32(write[r]))*u;
+    }
+}
+// One warp per row. E2M1 is low-nibble first; a scale covers 32 values.
+__device__ float e2m1(unsigned v) {
+    unsigned mag = v & 7;
+    float a = mag < 2 ? .5f*mag : __uint_as_float((mag + 252u) << 22);
+    return (v & 8) ? -a : a;
+}
+extern "C" __global__ void expert(const byte *w, const byte *sc, const int *ids,
+                                   const float *x, float *out, int m, int n, int first) {
+    int slot = blockIdx.y, r = blockIdx.x*4 + threadIdx.x/32;
+    int row = ids[slot]*m+r;
+    x += (first ? slot/10 : slot)*n;
+    w += row*(n/2);
+    sc += row*(n/32);
+    float sum = 0.f;
+    for (int j = (threadIdx.x%32)*8; j < n; j += 256) {
+        unsigned v = *reinterpret_cast<const unsigned*>(w+j/2);
+        float scale = __uint_as_float(unsigned(sc[j/32]) << 23), part = 0.f;
+#ifndef NANO_SCALAR_FP4
+        // PRMT selects four magnitudes at once, as exact half-unit integers.
+        #pragma unroll
+        for (int k = 0; k < 8; k += 4) {
+            unsigned bits = v >> (4*k);
+            unsigned mag = __byte_perm(0x03020100u, 0x0c080604u, bits & 0x7777);
+            float4 in = *reinterpret_cast<const float4*>(x+j+k);
+            float inputs[4] = {in.x, in.y, in.z, in.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float a = float((mag >> (8*i)) & 255) * .5f;
+                unsigned sign = ((bits >> (4*i)) & 8u) << 28;
+                part += __uint_as_float(__float_as_uint(a) | sign)*inputs[i];
+            }
+        }
+#else
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) part += e2m1(v >> (4*k))*x[j+k];
+#endif
+        sum += part*scale;
+    }
+    sum = warp_sum(sum);
+    if (!(threadIdx.x%32)) out[slot*m+r] = first ? act(sum) : sum;
+}
+extern "C" __global__ void mix(const float *experts, const float *weights, const bf *gain, float *y) {
+    int b = blockIdx.x, t = threadIdx.x;
+    float a = 0.f;
+    for (int k = 0; k < 10; ++k) a += weights[b*10+k]*experts[(b*10+k)*768+t];
+    y[b*768+t] = a*rsqrtf(block_sum(a*a)/768 + 1e-5f)*f32(gain[t]);
+}
+// Store unfiltered inputs in chronological order. Each 128-channel Q/K
+// vector has its own L2 norm; the values are not normalized.
+extern "C" __global__ void conv(float *x, const bf *w, float *history, int normalize) {
+    int t = threadIdx.x, i = blockIdx.x*128+t, n = gridDim.x*128;
+    int j = blockIdx.y*n+i;
+    float *h = history+j*3;
+    w += i*4;
+    float v = h[0]*f32(w[0]) + h[1]*f32(w[1]) + h[2]*f32(w[2]) + x[j]*f32(w[3]);
+    h[0] = h[1]; h[1] = h[2]; h[2] = x[j];
+    v *= sigmoid(v);
+    if (normalize) v *= rsqrtf(block_sum(v*v) + 1e-6f);
+    x[j] = v;
+}
+// Each warp owns one value channel of a [64,128] state matrix. Decay once,
+// apply all three delta updates in order, then query the new state.
+extern "C" __global__ void gdp(const float *q, const float *k, const float *v,
+                                const float *beta, const float *decay, const bf *A,
+                                const bf *dt, float *state, const float *gate, float *out) {
+    int h = blockIdx.y, d = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x%32;
+    int row = h*64+d;
+    float z = decay[h]+f32(dt[h%24]);
+    float forget = expf(-expf(f32(A[h%24]))*(fmaxf(z,0.f)+log1pf(expf(-fabsf(z)))));
+    float s[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) s[j] = forget*state[row*128+j*32+lane];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        int u = h*3+i;
+        float dot = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) dot += s[j]*k[u*128+j*32+lane];
+        float delta = (v[u*64+d]-warp_sum(dot))*sigmoid(beta[u]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) s[j] += delta*k[u*128+j*32+lane];
+    }
+    float dot = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        state[row*128+j*32+lane] = s[j];
+        dot += s[j]*q[h*128+j*32+lane];
+    }
+    dot = warp_sum(dot);
+    if (!lane) out[row] = dot*rsqrtf(128.f)*gate[row]*sigmoid(gate[row]);
+}
+extern "C" __global__ void gated_norm(float *x, const bf *gain) {
+    int i = blockIdx.x*64 + threadIdx.x;
+    float a = x[i];
+    x[i] = a*rsqrtf(block_sum(a*a)/64 + 1e-5f)*f32(gain[i%1536]);
+}
+extern "C" __global__ void append_kv(const float *k, const float *v, float *cache, const int *pos, int limit) {
+    int b = blockIdx.x, t = threadIdx.x, i = (b*limit + pos[0])*512+t;
+    cache[i] = k[b*256+t]; cache[i+256] = v[b*256+t];
+}
+// With <= 2048 tokens the DSA selection contains every causal position.
+extern "C" __global__ void mqa(const float *q, const float *cache, const int *pos, int limit, float *out) {
+    __shared__ float scores[2048];
+    __shared__ float maxes[8];
+    int t = threadIdx.x, h = blockIdx.x, n = pos[0]+1;
+    cache += (h/16)*limit*512;
+    q += h*256;
+    for (int i = t/32; i < n; i += 8) {
+        float dot = 0.f;
+        for (int j = t%32; j < 256; j += 32) dot += q[j]*cache[i*512+j];
+        dot = warp_sum(dot);
+        if (!(t%32)) scores[i] = dot/16.f;
+    }
+    __syncthreads();
+    float m = -3.40282346e38f;
+    for (int i = t; i < n; i += 256) m = fmaxf(m,scores[i]);
+    for (int d = 16; d; d >>= 1) m = fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
+    if (!(t%32)) maxes[t/32] = m;
+    __syncthreads();
+    for (int j = 0; j < 8; ++j) m = fmaxf(m,maxes[j]);
+    float sum = 0.f;
+    for (int i = t; i < n; i += 256) sum += (scores[i] = expf(scores[i]-m));
+    sum = block_sum(sum);
+    float y = 0.f;
+    for (int i = 0; i < n; ++i) y += scores[i]*cache[i*512+256+t];
+    out[h*256+t] = y/sum;
+}
+extern "C" __global__ void advance(int *pos) { ++pos[0]; }

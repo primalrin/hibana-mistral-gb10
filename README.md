@@ -4,11 +4,24 @@
 
 This independent project ports pieces of [Hibana](https://github.com/sharar-project/hibana) to [OpenUncensored / NemoChonk Nano 95B A7B Uncensored](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored), targeting ASUS Ascent GX10 and DGX Spark. Start with one CUDA kernel, no weights, and a CPU oracle. Then measure a running server with the same prompts at 1, 2 and 4 concurrent requests.
 
-> **Kernel prototype.** This repository does not load the 95B checkpoint or generate text yet. The server benchmark is a standalone client. No NemoChonk tokens/s result is claimed.
+> **Experimental text decoder.** [Run the native CuPy CLI](NATIVE.md) with local Nano weights, or test a single kernel without them. The CLI targets greedy batches of 1, 2 or 4 short prompts. The HTTP benchmark is a separate client. Reference-logit parity remains open.
 
 [![CPU checks](https://github.com/primalrin/hibana-mistral-gb10/actions/workflows/test.yml/badge.svg)](https://github.com/primalrin/hibana-mistral-gb10/actions/workflows/test.yml)
 
 [Run the kernel](#run-the-kernel) · [Benchmark a server](#benchmark-a-server) · [Report hardware results](https://github.com/primalrin/hibana-mistral-gb10/issues/new?template=hardware.md) · [Apache 2.0](LICENSE)
+
+## Decode on one GX10
+
+**115.9 tokens/s total across four sequences** in a fixed batch with optional INT8 projections. The default BF16 path reached 71.0. Both use the checkpoint’s packed MXFP4 experts, a recurrent Gated DeltaProduct kernel, short-context causal MQA and CUDA Graphs.
+
+| Dense weights | 1 sequence | 2 sequences | 4 sequences |
+| --- | ---: | ---: | ---: |
+| BF16 (default) | 23.05 | 42.46 | 71.01 |
+| INT8 (lossy) | 39.40 | 67.25 | 115.86 |
+
+Aggregate greedy decode tokens/s, **not HTTP throughput**. Each row generates 64 tokens including reasoning; the timer excludes prompt processing and the first prediction. INT8 changed some generated tokens. These results do not establish equal quality or a speedup over another engine.
+
+[Run the decoder and reproduce the benchmark](NATIVE.md) · [Per-trial timings](gx10-64.json) · [Benchmark script](bench_native.py)
 
 ## Run the kernel
 
@@ -77,8 +90,8 @@ The [Qwen3.8 Flash Next v1.4.0 recipe](https://github.com/prestonlogan/Qwen3.8-F
 ## Where to contribute
 
 1. **Validate routing.** Compare IDs and normalized weights on real layer inputs against the reference runtime, especially near the tenth-place boundary. Report the first disagreement before optimizing further.
-2. **Load one routed layer.** Verify packed MXFP4 experts, latent projections, clamped squared ReLU and the shared branch against reference outputs.
-3. **Reach greedy decode.** Add Gated DeltaProduct state, sparse attention and residual handling. Compare logits before enabling MTP or graph capture.
+2. **Validate a routed layer.** Compare complete shortcut and shared branches against reference outputs, beyond the single-expert NumPy check.
+3. **Check greedy decode.** Compare logits and state with Mistral's runtime. Profile the unembedding and BF16 projections before changing precision or adding MTP.
 4. **Measure serving.** Publish reproducible single-user latency and four-request throughput with memory and quality checks.
 
 For CPU tests run `python -m pip install numpy` then `python -m unittest -v`. For an optional Python GPU cross-check install a compatible CuPy build (`cupy-cuda13x` on the tested CUDA 13 system) and run `python router.py`. That script compares with eager CuPy full sorting, a different baseline from the table.
