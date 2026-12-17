@@ -6,6 +6,8 @@ This independent project ports pieces of [Hibana](https://github.com/sharar-proj
 
 > **Kernel prototype.** This repository does not load the 95B checkpoint or generate text yet. The server benchmark is a standalone client. No NemoChonk tokens/s result is claimed.
 
+[![CPU checks](https://github.com/primalrin/hibana-mistral-gb10/actions/workflows/test.yml/badge.svg)](https://github.com/primalrin/hibana-mistral-gb10/actions/workflows/test.yml)
+
 [Run the kernel](#run-the-kernel) · [Benchmark a server](#benchmark-a-server) · [Report hardware results](https://github.com/primalrin/hibana-mistral-gb10/issues/new?template=hardware.md) · [Apache 2.0](LICENSE)
 
 ## Run the kernel
@@ -49,7 +51,16 @@ The probe reads two HTTPS ranges from revision `ebe02149`, checks SHA-256, expan
 
 RTX 4070 SUPER, Windows, CUDA 13.0, `sm_89`. One run of [check.cu](check.cu): 12 cases per shape including ties, exact IDs and absolute weight error below 2e-6 against CPU. CUDA events, 100 warmups per implementation, median of nine groups of 1,000 launches on the last case. The baseline is our simple 512-thread CUDA tree, **not** upstream Hibana or vLLM. Host launch overhead and clocks can dominate these small timings. Four rows do not simulate four complete chat requests.
 
-**GB10 status:** compiled for `sm_121`; on a shared GX10 the first allocation failed with CUDA out-of-memory while another model was resident. No GB10 timing yet. A clean run on an idle machine is the most useful contribution right now.
+**ASUS GX10 · NVIDIA GB10, Linux, CUDA 13.0, `sm_121`** · same harness, shared machine, one successful run. An earlier attempt ran out of CUDA memory; leave space for the context. Please report independent idle-machine runs.
+
+| Synthetic rows | Block reduction (µs) | Warp selection (µs) |
+| ---: | ---: | ---: |
+| 1 | 14.631 | 11.462 |
+| 2 | 10.227 | 7.077 |
+| 4 | 10.225 | 6.992 |
+| 16 | 10.229 | 7.201 |
+
+Both kernels passed the synthetic CPU checks. On this GX10, `python probe.py --cuda` also matched CPU IDs and weights for the pinned gate probe (CPU matrix multiply, GPU selection). These are kernel measurements only.
 
 ## Benchmark a server
 
