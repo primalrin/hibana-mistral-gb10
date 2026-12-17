@@ -68,6 +68,36 @@ python bench_multi.py "$MODEL" --translation --tokens 448 --trials 1 --batches 4
 
 [Arithmetic](gx10-multi.jsonl): one warmup, three timed runs per configuration, 64 tokens per row including the first untimed prediction. [Translation](gx10-translation.jsonl): one warmup and **one** measured run, equal 18-token prompts, independent EOS, final text only. Mixed INT4 soft depth 2 changed «Он открыл дверь.» to «Он открыл дверь, толкнув её.» and «Скоро рассветёт.» to «Скоро рассветет.». These are string differences, not evidence that one translation is better. Compare time to finish as well as tokens/s: reasoning length varies. Run `python audit.py` to check both logs.
 
+## Expert ablation
+
+```bash
+python bench_experts.py "$MODEL" > experts.jsonl
+python bench_schedule.py "$MODEL" > schedule.jsonl
+python -m unittest test_experts
+```
+
+Both runs use mixed INT4 dense layers, four distinct prompts from `bench_multi.py`, greedy targets, and a 65,536-token draft head when used. Each arithmetic cell is a median of three trials after warmup, 252 emitted tokens after prefill (64 cap per row). Each translation cell is one timed batch after warmup (448 cap, EOS per row). Times exclude calibration, conversion and prefill. The variants are benchmark-only; the default decoder still uses tiled MXFP4.
+
+| [First sweep](gx10-experts.jsonl) | Plain tok/s | Exact depth 1 | Soft depth 2, gap 0.5 | Plain translation seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Tiled MXFP4 | 144.55 | 154.41 | 165.42 | 5.899 |
+| Paired MXFP4 | 139.75 | 144.56 | 150.04 | 6.006 |
+| W3A8 | 132.23 | 149.01 | 175.33 | 8.897 |
+
+In plain MXFP4 40,246 of 70,560 assignments were unique within layer and step. Pairing skipped 19,270 weight traversals, retaining separate accumulators and identical IDs. This is logical reuse, not measured DRAM traffic. Tiled loads already favor L2 reuse. `expert_ms` is an isolated 20-replay CUDA event average on the last warmup buffers, not an additive cost. `first_mismatch` compares against tiled at the same depth and margin. Each exact run also matched its own plain decode.
+
+W3 minimizes squared weight error weighted by per-channel activation second moments from one separate multilingual prompt, pooled across experts per layer and direction with 10% mean damping. Each 32-weight group chooses one of eight scale multipliers (0.25 through 2), stores signed codes −3…3 in three byte planes plus a BF16 scale (14 vs 17 bytes per group), and uses INT8 activations per 128 inputs with DP4A. Only routed target weights change; draft experts remain MXFP4. The small calibration sample is not a quality evaluation.
+
+| [Second sweep](gx10-schedule.jsonl) | Exact depth 1 | Soft depth 2 | Soft translation seconds |
+| --- | ---: | ---: | ---: |
+| Tiled MXFP4 | 154.95 | 168.01 | 8.768 |
+| W3 | 148.86 | 175.31 | — |
+| W3 sorted by expert ID | 150.26 | 175.81 | 8.217 |
+
+Sorting schedules matching weight tiles next to each other without reordering outputs. Its soft gain over unsorted W3 is under 0.3%; the two produced identical IDs on arithmetic. W3 soft used 25 verification rounds vs 27 for tiled, so the end-to-end gain cannot be attributed to bandwidth alone. All four arithmetic sequences changed. For 他推开了门。 tiled soft gave «Он открыл дверь, толкнув её.» and sorted W3 soft gave «Он открыл дверь.»; the other three final strings matched. The latter batch generated 805 vs 901 timed tokens, so it finished sooner despite lower tokens/s.
+
+**Where this approach stops.** At 337.4 tok/s the 252 tokens have a 0.747 s budget. `control_s` replays recorded decisions with the target expert products and their packing/sort removed and their outputs zeroed. It still runs the draft, dense projections, routing, mixing, state updates, heads and synchronization. It computes invalid logits and is **not generation**. Even this control took a median 0.761 s for sorted W3 soft (0.822 s tiled soft). On the W3 trace, fetching each distinct expert once per layer per pass from cold memory would additionally require 27,634 × 2 × 768 × 4096 × 14/32 bytes, about 0.279 s at 273 GB/s. These are diagnostics for this serial schedule, not a hardware ceiling. Further progress requires work outside the target expert kernels, e.g. reducing draft and recurrent-state work.
+
 ## Checks and boundaries
 
 ```bash

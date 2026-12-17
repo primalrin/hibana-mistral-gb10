@@ -135,11 +135,15 @@ __device__ float e2m1(unsigned v) {
     float a = mag < 2 ? .5f*mag : __uint_as_float((mag + 252u) << 22);
     return (v & 8) ? -a : a;
 }
-extern "C" __global__ void expert(const byte *w, const byte *sc, const int *ids,
+template<bool Pair> __device__ void expert_dot(const int *partners, const byte *w, const byte *sc, const int *ids,
                                    const float *x, float *out, int m, int n, int first) {
     // Interleave slots by output tile so shared experts can hit L2.
     int slot = blockIdx.y, r = (blockIdx.z*gridDim.x+blockIdx.x)*4 + threadIdx.x/32;
     int row = ids[slot]*m+r;
+    int other = Pair ? partners[slot] : -1;
+    if (other >= 0 && other < slot) return;
+    const float *x2 = other < 0 ? x : x + (first ? other/10 : other)*n;
+    float sum2 = 0.f;
     x += (first ? slot/10 : slot)*n;
     w += row*(n/2);
     sc += row*(n/32);
@@ -147,6 +151,7 @@ extern "C" __global__ void expert(const byte *w, const byte *sc, const int *ids,
     for (int j = (threadIdx.x%32)*8; j < n; j += 256) {
         unsigned v = *reinterpret_cast<const unsigned*>(w+j/2);
         float scale = __uint_as_float(unsigned(sc[j/32]) << 23), part = 0.f;
+        float part2 = 0.f;
 #ifndef NANO_SCALAR_FP4
         // PRMT selects four magnitudes at once, as exact half-unit integers.
         #pragma unroll
@@ -159,17 +164,41 @@ extern "C" __global__ void expert(const byte *w, const byte *sc, const int *ids,
             for (int i = 0; i < 4; ++i) {
                 float a = float((mag >> (8*i)) & 255) * .5f;
                 unsigned sign = ((bits >> (4*i)) & 8u) << 28;
-                part += __uint_as_float(__float_as_uint(a) | sign)*inputs[i];
+                float value = __uint_as_float(__float_as_uint(a) | sign);
+                part += value*inputs[i];
+                if (other >= 0) part2 += value*x2[j+k+i];
             }
         }
 #else
         #pragma unroll
-        for (int k = 0; k < 8; ++k) part += e2m1(v >> (4*k))*x[j+k];
+        for (int k = 0; k < 8; ++k) {
+            part += e2m1(v >> (4*k))*x[j+k];
+            if (other >= 0) part2 += e2m1(v >> (4*k))*x2[j+k];
+        }
 #endif
         sum += part*scale;
+        if (other >= 0) sum2 += part2*scale;
+    }
+    if (other >= 0) {
+        sum2 = warp_sum(sum2);
+        if (!(threadIdx.x%32)) out[other*m+r] = first ? act(sum2) : sum2;
     }
     sum = warp_sum(sum);
     if (!(threadIdx.x%32)) out[slot*m+r] = first ? act(sum) : sum;
+}
+extern "C" __global__ void expert(const byte *w, const byte *sc, const int *ids,
+        const float *x, float *out, int m, int n, int first) {
+    expert_dot<false>(nullptr,w,sc,ids,x,out,m,n,first);
+}
+extern "C" __global__ void paired_expert(const byte *w, const byte *sc, const int *ids,
+        const float *x, float *out, int m, int n, int first, const int *partners) {
+    expert_dot<true>(partners,w,sc,ids,x,out,m,n,first);
+}
+extern "C" __global__ void pair_slots(const int *ids, int *partners) {
+    int i=threadIdx.x, id=ids[i], rank=0, prev=-1, next=-1;
+    for (int j=0;j<i;j++) if (ids[j]==id) { ++rank; prev=j; }
+    for (int j=i+1;j<blockDim.x;j++) if (ids[j]==id) { next=j; break; }
+    partners[i]=(rank&1)?prev:next;
 }
 extern "C" __global__ void mix(const float *experts, const float *weights, const bf *gain, float *y) {
     int b = blockIdx.x, t = threadIdx.x;
@@ -305,7 +334,7 @@ extern "C" __global__ void add_res(float *x, const float *a) {
 }
 // Blockwise activation quantization. One warp per 128 input columns.
 extern "C" __global__ void pack_x(const float *x, signed char *q, float *scale) {
-    int g=blockIdx.x*4+threadIdx.x/32, t=threadIdx.x%32;
+    int g=blockIdx.x*(blockDim.x/32)+threadIdx.x/32, t=threadIdx.x%32;
     float m=0;
     for(int j=0;j<4;j++) m=fmaxf(m,fabsf(x[g*128+t+j*32]));
     for(int d=16;d;d>>=1) m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
@@ -382,3 +411,52 @@ NIB(3)
 NIB(6)
 NIB(12)
 NIB(16)
+
+// W3: four lanes jointly select a scale for one MX block. Channel
+// importance is shared across experts within a layer and direction.
+__device__ int code3(float v) { return max(-3,min(3,__float2int_rn(v))); }
+extern "C" __global__ void fit3(const unsigned *src, const byte *scale, const float *importance,
+        byte *q, bf *s, int n) {
+    int i=blockIdx.x*128+threadIdx.x, count=gridDim.x*128;
+    unsigned a=src[i];
+    float best=3.40282346e38f, choice=1;
+    for(int k=0;k<8;k++) {
+        float step=.25f*(k+1), cost=0;
+        #pragma unroll
+        for(int j=0;j<8;j++) {
+            float v=e2m1(a>>(4*j)), d=v-step*code3(v/step);
+            cost+=importance[(i*8+j)%n]*d*d;
+        }
+        cost+=__shfl_xor_sync(0xffffffff,cost,1);
+        cost+=__shfl_xor_sync(0xffffffff,cost,2);
+        if(cost<best) { best=cost; choice=step; }
+    }
+    unsigned u=0;
+    for(int j=0;j<8;j++) u|=unsigned(4+code3(e2m1(a>>(4*j))/choice))<<(3*(j/4)+6*(j%4));
+    q[i]=u; q[i+count]=u>>8; q[i+2*count]=u>>16;
+    if(!(i%4)) s[i/4]=__float_as_uint(choice*__uint_as_float(unsigned(scale[i/4])<<23))>>16;
+}
+// Stable rank sort for small fixed batches; visit matching tiles back to back.
+extern "C" __global__ void slot_order(const int *ids, int *order) {
+    int i=threadIdx.x, id=ids[i], rank=0;
+    for (int j=0;j<blockDim.x;j++) rank+=(ids[j]<id || (ids[j]==id && j<i));
+    order[rank]=i;
+}
+extern "C" __global__ void expert3(const byte *q, const bf *s, const int *ids, const int *x,
+        float *out, int m, int n, int first, const float *xs, int count, const int *order, int sorted) {
+    int slot=sorted ? order[blockIdx.y] : blockIdx.y;
+    int r=(blockIdx.z*gridDim.x+blockIdx.x)*4+threadIdx.x/32;
+    int row=ids[slot]*m+r, base=(first ? slot/10 : slot)*(n/8);
+    float sum=0;
+    for(int j=threadIdx.x%32;j<n/8;j+=32) {
+        int i=row*(n/8)+j;
+        unsigned u=q[i]|(unsigned(q[i+count])<<8)|(unsigned(q[i+2*count])<<16);
+        unsigned v=(u&63)|((u&0xfc0)<<2)|((u&0x3f000)<<4)|((u&0xfc0000)<<6);
+        int lo=__vsub4(v&0x07070707,0x04040404), hi=__vsub4((v>>3)&0x07070707,0x04040404);
+        int k=base+j;
+        int dot=__dp4a(hi,x[2*k+1],__dp4a(lo,x[2*k],0));
+        sum+=float(dot)*(f32(s[i/4])*xs[k/16]);
+    }
+    sum=warp_sum(sum);
+    if(!(threadIdx.x%32)) out[slot*m+r]=first?act(sum):sum;
+}

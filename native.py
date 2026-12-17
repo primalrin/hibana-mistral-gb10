@@ -204,6 +204,9 @@ def kernels(cp):
 
 class Decoder:
     """Compile a fixed-address launch list. Graphs and eager mode use the same list."""
+    pair_experts = False
+    sort_w3 = False
+
     def __init__(self, cp, weights, batch, limit, graph=True, *, steps=1, dp4a=False):
         if batch not in (1, 2, 4) or not 1 <= limit <= 2048:
             raise ValueError('unsupported batch or sequence length')
@@ -299,13 +302,26 @@ class Decoder:
         ids = self.cp.empty((self.batch, 10), self.cp.int32)
         weights = self.temp(10)
         self.launch('route', (self.batch,), 32, logits, self.w[p + 'router_biases'], ids, weights)
+        if self.pair_experts:
+            partners = self.cp.empty_like(ids)
+            self.launch('pair_slots', (1,), ids.size, ids, partners)
+        order = ids
+        if self.sort_w3:
+            order = self.cp.empty_like(ids)
+            self.launch('slot_order', (1,), ids.size, ids, order)
         x = self.dense(p + 'routed_expert_down_proj', shortcut)
         for key, m, n in [('w1', 4096, 768), ('w2', 768, 4096)]:
             w = p + 'experts.' + key + '.weight'
             out = self.temp(m*10)
             tile = 16 if self.batch >= 2 else m//4
-            self.launch('expert', (tile, self.batch*10, m//(4*tile)), 128, self.w[w], self.w[w + '_scale'],
-                        ids, x, out, m, n, key == 'w1')
+            op, extra = ('paired_expert', (partners,)) if self.pair_experts else ('expert', ())
+            if self.w[w + '_scale'].dtype == self.cp.uint16:
+                q = self.cp.empty(x.shape, self.cp.int8)
+                scales = self.temp(x.shape[1]//128)
+                self.launch('pack_x', (x.size//256,), 64, x, q, scales)
+                x, op, extra = q, 'expert3', (scales, self.w[w].size//3, order, self.sort_w3)
+            self.launch(op, (tile, self.batch*10, m//(4*tile)), 128, self.w[w], self.w[w + '_scale'],
+                        ids, x, out, m, n, key == 'w1', *extra)
             x = out
         mixed = self.temp(768)
         self.launch('mix', (self.batch,), 768, x, weights, self.w[p + 'routed_expert_norm.weight'], mixed)

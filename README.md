@@ -12,6 +12,8 @@ This independent project ports pieces of [Hibana](https://github.com/sharar-proj
 
 ## Decode on one GX10
 
+**Do fewer expert reads make Nano faster?** Four distinct arithmetic requests shared 43% of their plain-decode expert assignments. Explicit pairing preserved the tokens but ran slower. With two soft drafts, sorted W3 experts reached **175.81 aggregate decode tokens/s** versus 168.01 for MXFP4 in the same sweep. W3 changed all four sequences. For four short translations, plain MXFP4 still finished sooner. [Measurements, translation text and a no-expert timing control](NATIVE.md#expert-ablation).
+
 **How many tokens should Nano draft?** On the same short arithmetic prompts, three drafts helped one or two INT8 sequences, but one draft won at four. [New depth sweep](gx10-multi.jsonl), aggregate decode tokens/s:
 
 | INT8 sequences | Plain | 1 draft | 2 drafts | 3 drafts |

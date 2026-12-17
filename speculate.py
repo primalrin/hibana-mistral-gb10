@@ -60,7 +60,7 @@ class Pair(Decoder):
         # positions have attended. They are never committed to a live row.
         pos = positions + np.arange(self.steps, dtype=np.int32)[:, None]
         self.pos.set(np.minimum(pos, self.remaining-1).astype(np.int32).ravel())
-        return Decoder.step_unchecked(self, np.concatenate((ids, np.ravel(proposal))), predict)
+        return self.step_unchecked(np.concatenate((ids, np.ravel(proposal))), predict)
 
     def close(self, margin):
         n = self.depth*self.rows
