@@ -12,16 +12,23 @@ This independent project ports pieces of [Hibana](https://github.com/sharar-proj
 
 ## Decode on one GX10
 
-**115.9 tokens/s total across four sequences** in a fixed batch with optional INT8 projections. The default BF16 path reached 71.0. Both use the checkpoint’s packed MXFP4 experts, a recurrent Gated DeltaProduct kernel, short-context causal MQA and CUDA Graphs.
+**143.02 tokens/s total across four sequences with INT8 and one-token MTP.** Mixed INT4 reaches 151.86 but changes substantially more predictions. Both keep the checkpoint’s packed MXFP4 experts, recurrent Gated DeltaProduct, short-context causal MQA and CUDA Graphs.
 
 | Dense weights | 1 sequence | 2 sequences | 4 sequences |
 | --- | ---: | ---: | ---: |
-| BF16 (default) | 23.05 | 42.46 | 71.01 |
-| INT8 (lossy) | 39.40 | 67.25 | 115.86 |
+| BF16 (default) | 22.68 | 42.81 | 74.99 |
+| INT8 | 38.44 | 66.99 | 119.82 |
+| INT8 + MTP | 54.28 | 91.17 | 143.02 |
+| Mixed INT4 | 51.50 | 85.46 | 141.27 |
+| Mixed INT4 + MTP | 69.67 | 104.66 | 151.86 |
 
 Aggregate greedy decode tokens/s, **not HTTP throughput**. Each row generates 64 tokens including reasoning; the timer excludes prompt processing and the first prediction. INT8 changed some generated tokens. These results do not establish equal quality or a speedup over another engine.
 
-[Run the decoder and reproduce the benchmark](NATIVE.md) · [Per-trial timings](gx10-64.json) · [Benchmark script](bench_native.py)
+Medians of three runs after warmup. Drafts used the first 65,536 vocabulary entries; the target scored all 262,144. Verified output IDs matched the respective non-speculative target on every timed batch. On three short English, Russian and Chinese passages, teacher-forced top-1 agreement with BF16 was 55/57 for INT8 and 40/57 for mixed INT4. This is a drift check, not a language benchmark.
+
+[Reproduce on GX10](NATIVE.md) · [Per-trial timings and checks](gx10-pair.json) · [Experiment](experiment.py) · [Original baseline](gx10-64.json)
+
+**Why not 337.4?** The mixed INT4 run needed 38 target passes to emit 252 timed tokens. Counting each dense matrix once per pass and each distinct routed expert once per layer per pass gives 38 × 2,434,793,472 + 39,995 × 3,342,336 = 226.2 GB. Assuming no cross-pass weight retention, perfect within-pass reuse and the [Spark's advertised 273 GB/s](https://www.nvidia.com/en-us/products/workstations/dgx-spark/), that projects to 304.1 tokens/s even before draft and state traffic. This is a traffic model for this trace, not measured bandwidth or a universal hardware limit. Run `python audit.py` to recompute it. Deeper verification or a different weight representation would change the calculation.
 
 ## Run the kernel
 
@@ -91,7 +98,7 @@ The [Qwen3.8 Flash Next v1.4.0 recipe](https://github.com/prestonlogan/Qwen3.8-F
 
 1. **Validate routing.** Compare IDs and normalized weights on real layer inputs against the reference runtime, especially near the tenth-place boundary. Report the first disagreement before optimizing further.
 2. **Validate a routed layer.** Compare complete shortcut and shared branches against reference outputs, beyond the single-expert NumPy check.
-3. **Check greedy decode.** Compare logits and state with Mistral's runtime. Profile the unembedding and BF16 projections before changing precision or adding MTP.
+3. **Check greedy decode.** Extend the three-position NumPy check to long traces from Mistral's runtime and measure multilingual draft acceptance.
 4. **Measure serving.** Publish reproducible single-user latency and four-request throughput with memory and quality checks.
 
 For CPU tests run `python -m pip install numpy` then `python -m unittest -v`. For an optional Python GPU cross-check install a compatible CuPy build (`cupy-cuda13x` on the tested CUDA 13 system) and run `python router.py`. That script compares with eager CuPy full sorting, a different baseline from the table.

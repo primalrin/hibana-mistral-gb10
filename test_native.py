@@ -182,11 +182,11 @@ class Numerics(unittest.TestCase):
         dc = cp.asarray(cache)
         out = cp.empty(q.shape, cp.float32)
         for i in [0, 13, n-1]:
-            pos = cp.asarray([i], cp.int32)
+            pos = cp.asarray([i, i], cp.int32)
             cache[:, i] = self.rand(2, 512)
-            self.run_kernel('append_kv', (2,), 256, cp.asarray(cache[:, i, :256].copy()),
+            self.run_kernel('append_rows', (2,), 256, cp.asarray(cache[:, i, :256].copy()),
                             cp.asarray(cache[:, i, 256:].copy()), dc, pos, n)
-            self.run_kernel('mqa', (32,), 256, cp.asarray(q), dc, pos, n, out)
+            self.run_kernel('attend_rows', (32,), 256, cp.asarray(q), dc, pos, n, out)
             score = q @ cache[:, :i+1, :256].transpose(0, 2, 1)/16
             prob = np.exp(score - score.max(-1, keepdims=True))
             expected = (prob/prob.sum(-1, keepdims=True)) @ cache[:, :i+1, 256:]

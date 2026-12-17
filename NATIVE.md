@@ -36,15 +36,31 @@ One ASUS Ascent GX10, SM121, driver 580.178.04, CUDA 13.0, Python 3.12.3, CuPy 1
 
 `--int8` quantizes dense projection weights including the router and vocabulary head after loading, without changing files on disk. Each output row uses its maximum absolute value divided by 127 (scale 1 for an all-zero row), round-to-nearest-even and FP32 accumulation. The input embedding stays BF16. The flag saves bandwidth, not the initial load peak. Some four-row benchmark token IDs differed from BF16. Both paths answered 2+2 with 4, named Paris and translated 今天下雨了。 as «Сегодня пошёл дождь.» in separate single-prompt runs with a 448-token budget. These are smoke tests only.
 
+## Paired verification and precision experiments
+
+```bash
+OPENBLAS_NUM_THREADS=2 python oracle.py "$MODEL" --ids 1 3 4 --out oracle.npy
+python experiment.py "$MODEL" --oracle oracle.npy --modes bf16 int8 mtp --draft-vocab 65536 > q8.jsonl
+python experiment.py "$MODEL" --oracle oracle.npy --modes int4 mtp --draft-vocab 65536 > q4.jsonl
+python native.py "$MODEL" --prompt 'What is 2+2?' --tokens 64 --int8 --mtp
+python audit.py  # check the published extract, no GPU required
+```
+
+`--mtp` uses the checkpoint's draft layer to propose one token. The target evaluates two positions together, serializing recurrent updates and committing the second state only on a match. Each lane advances independently. Rejected KV entries are overwritten. Only greedy decoding with graphs and a quantized target is supported. The CLI drafts over the full vocabulary; `experiment.py` can restrict only the draft head to a prefix. A token outside that prefix can still be emitted by the full target. This shortcut can hurt acceptance on other languages. The experiment aborts on any mismatch with the same target's ordinary decode, not with BF16.
+
+`--int4` is uncalibrated. For large projections (at least 1024 rows and input width divisible by 512), it packs signed values from −7 to 7, with FP32 scales per 64 weights and INT8 inputs per 128 values. Other quantized projections keep INT8 weights. The optional `dp4a` experiment instead quantizes activations for INT8 dot products. Neither changes the stored checkpoint. Do not assume quality equivalence.
+
+In [the extract](gx10-pair.json), `short/q8` and `short/q4` correspond to the commands above. `pair/runs` is an earlier untiled run; `tile/tiled` uses tiled expert launches and the full draft vocabulary; `tile/four` is the first mixed INT4 run. Trial 0 is warmup. IDs are replaced with SHA-256 of Python `json.dumps(ids).encode()`; answers exclude reasoning. `isolated_ms` uses CUDA events around 20 graph replays per kernel family on populated buffers. These timings are diagnostic, not additive. The oracle separately implements the short text forward pass in NumPy; it checks our mathematical interpretation, not the vendor's exact numerical path.
+
 ## Checks and boundaries
 
 ```bash
 python -m unittest -v test_native
-NANO_CUDA=1 NANO_MODEL="$MODEL" python -m unittest -v test_native
+NANO_CUDA=1 NANO_MODEL="$MODEL" python -m unittest -v
 ```
 
 The GPU tests compare batched BF16 projections, both packed expert matrix directions, four recurrent GDP updates and causal MQA with NumPy. Set `NANO_MODEL` to include real layer 12, expert 0 from the first shard on synthetic input. Use `--eager` to bypass CUDA graph capture; both modes use the same fixed-address kernels. A local `Decoder` instance owns one batch's recurrent state and KV cache; create a fresh instance for a new conversation.
 
 The equations follow [Mistral's NVIDIA implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia). The checkpoint stores dense FFNs under their own sublayer index, but shortcut experts and their FFN connection under the preceding mixer. The routed branch reads the three residual streams **before** the mixer writes; the shared branch reads them afterward. The GDP kernel applies decay once, performs three ordered delta updates and gates the result before per-head RMS normalization. At most 2,048 tokens fit per row including output: the DSA top-k then covers every causal key, so full causal MQA suffices. Longer sequences are rejected.
 
-By default dense weights remain BF16 instead of being requantized with the supplied FP8 scales. Activations, attention caches, wide residuals and recurrent state are FP32. Expert weights stay packed MXFP4 (low nibble first, one E8M0 scale per 32 values). These choices can change logits and routing relative to the reference. No vision, MTP, sampling or long-context indexer is implemented.
+By default dense weights remain BF16 instead of being requantized with the supplied FP8 scales. Activations, attention caches, wide residuals and recurrent state are FP32 by default. Expert weights stay packed MXFP4 (low nibble first, one E8M0 scale per 32 values). These choices can change logits and routing relative to the reference. No vision, sampling or long-context indexer is implemented.

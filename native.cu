@@ -22,6 +22,10 @@ __device__ float block_sum(float x) {
     __syncthreads();
     return warp_sum(t % 32 < blockDim.x / 32 ? sums[t % 32] : 0.f);
 }
+extern "C" __global__ void embed_one(const bf *table, const int *ids, float *out) {
+    int i=blockIdx.x*256+threadIdx.x, b=blockIdx.y;
+    out[b*3072+i]=f32(table[ids[b]*3072+i]);
+}
 extern "C" __global__ void embed(const bf *table, const int *ids, float *streams) {
     int d = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
     float x = f32(table[ids[b]*3072 + d]);
@@ -51,6 +55,7 @@ template<int B> __device__ void dense(const bf *w, const float *x, float *y,
 DENSE(1)
 DENSE(2)
 DENSE(4)
+DENSE(8)
 // Optional symmetric weight-only quantization, one FP32 scale per output row.
 extern "C" __global__ void pack8(const bf *w, signed char *q, float *sc, int cols) {
     int r = blockIdx.x, t = threadIdx.x;
@@ -88,6 +93,7 @@ template<int B> __device__ void quant_dot(const char4 *w, const float *sc, const
 QD(1)
 QD(2)
 QD(4)
+QD(8)
 extern "C" __global__ void wide_read(const float *s, const bf *logit, const bf *gain, float *out) {
     int b = blockIdx.x;
     s += b * 9216;
@@ -123,7 +129,8 @@ __device__ float e2m1(unsigned v) {
 }
 extern "C" __global__ void expert(const byte *w, const byte *sc, const int *ids,
                                    const float *x, float *out, int m, int n, int first) {
-    int slot = blockIdx.y, r = blockIdx.x*4 + threadIdx.x/32;
+    // Interleave slots by output tile so shared experts can hit L2.
+    int slot = blockIdx.y, r = (blockIdx.z*gridDim.x+blockIdx.x)*4 + threadIdx.x/32;
     int row = ids[slot]*m+r;
     x += (first ? slot/10 : slot)*n;
     w += row*(n/2);
@@ -211,15 +218,15 @@ extern "C" __global__ void gated_norm(float *x, const bf *gain) {
     float a = x[i];
     x[i] = a*rsqrtf(block_sum(a*a)/64 + 1e-5f)*f32(gain[i%1536]);
 }
-extern "C" __global__ void append_kv(const float *k, const float *v, float *cache, const int *pos, int limit) {
-    int b = blockIdx.x, t = threadIdx.x, i = (b*limit + pos[0])*512+t;
+extern "C" __global__ void append_rows(const float *k, const float *v, float *cache, const int *pos, int limit) {
+    int b = blockIdx.x, t = threadIdx.x, i = (b*limit + pos[b])*512+t;
     cache[i] = k[b*256+t]; cache[i+256] = v[b*256+t];
 }
 // With <= 2048 tokens the DSA selection contains every causal position.
-extern "C" __global__ void mqa(const float *q, const float *cache, const int *pos, int limit, float *out) {
+extern "C" __global__ void attend_rows(const float *q, const float *cache, const int *pos, int limit, float *out) {
     __shared__ float scores[2048];
     __shared__ float maxes[8];
-    int t = threadIdx.x, h = blockIdx.x, n = pos[0]+1;
+    int t = threadIdx.x, h = blockIdx.x, n = pos[h/16]+1;
     cache += (h/16)*limit*512;
     q += h*256;
     for (int i = t/32; i < n; i += 8) {
@@ -242,4 +249,97 @@ extern "C" __global__ void mqa(const float *q, const float *cache, const int *po
     for (int i = 0; i < n; ++i) y += scores[i]*cache[i*512+256+t];
     out[h*256+t] = y/sum;
 }
-extern "C" __global__ void advance(int *pos) { ++pos[0]; }
+extern "C" __global__ void advance(int *pos) { ++pos[threadIdx.x]; }
+
+// Speculative lanes store state after the first and second token separately.
+extern "C" __global__ void copy_rows(const float *src, float *dst, const int *mask, int width, int always) {
+    int b=blockIdx.y, j=blockIdx.x*256+threadIdx.x;
+    if (j<width && (always || mask[b])) dst[b*width+j]=src[b*width+j];
+}
+extern "C" __global__ void rms_add(const float *x, const float *a, const float *b,
+                                    const bf *gain, float *out, int adds, int stride) {
+    int row=blockIdx.x, t=threadIdx.x;
+    float val[12], sum=0;
+    #pragma unroll
+    for(int i=0;i<12;i++) {
+        int j=row*3072+i*256+t;
+        val[i]=x[j]+(adds ? a[j] : 0.f)+(adds>1 ? b[j] : 0.f);
+        sum+=val[i]*val[i];
+    }
+    float inv=rsqrtf(block_sum(sum)/3072+1e-5f);
+    for(int i=0;i<12;i++) out[row*stride+i*256+t]=val[i]*inv*f32(gain[i*256+t]);
+}
+extern "C" __global__ void add_res(float *x, const float *a) {
+    int i=blockIdx.x*256+threadIdx.x; x[i]+=a[i];
+}
+// Blockwise activation quantization. One warp per 128 input columns.
+extern "C" __global__ void pack_x(const float *x, signed char *q, float *scale) {
+    int g=blockIdx.x*4+threadIdx.x/32, t=threadIdx.x%32;
+    float m=0;
+    for(int j=0;j<4;j++) m=fmaxf(m,fabsf(x[g*128+t+j*32]));
+    for(int d=16;d;d>>=1) m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
+    float s=m>0?m/127.f:1.f;
+    if (!t) scale[g]=s;
+    for(int j=0;j<4;j++) { int i=g*128+t+j*32; q[i]=__float2int_rn(x[i]/s); }
+}
+template<int B> __device__ void dots8(const int *w,const float *s,const int *x,const float *xs,float *y,int rows,int cols,int activate) {
+    int r=blockIdx.x*4+threadIdx.x/32, lane=threadIdx.x%32;
+    if(r>=rows) return;
+    float acc[B]={};
+    for(int g=0;g<cols/128;g++) {
+        int a=w[r*(cols/4)+g*32+lane];
+        #pragma unroll
+        for(int b=0;b<B;b++) {
+            int k=b*(cols/128)+g;
+            acc[b]+=float(__dp4a(a,x[k*32+lane],0))*xs[k];
+        }
+    }
+    #pragma unroll
+    for(int b=0;b<B;b++) {
+        float dot=warp_sum(acc[b])*s[r];
+        if(!lane) y[b*rows+r]=activate?act(dot):dot;
+    }
+}
+#define DOTS(B) extern "C" __global__ void dots##B(const int *w,const float *s,const int *x,const float *xs,float *y,int m,int n,int a){ dots8<B>(w,s,x,xs,y,m,n,a); }
+DOTS(1)
+DOTS(2)
+DOTS(4)
+DOTS(8)
+
+// Symmetric groups of 64. Each byte holds two weights four columns apart.
+extern "C" __global__ void pack4(const bf *w, byte *q, float *s) {
+    int g=blockIdx.x*4+threadIdx.x/32, t=threadIdx.x%32;
+    int j=g*64+(t/4)*8+t%4;
+    float a=f32(w[j]), b=f32(w[j+4]), m=fmaxf(fabsf(a),fabsf(b));
+    for(int d=16;d;d>>=1) m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
+    float scale=m>0?m/7.f:1.f;
+    if(!t) s[g]=scale;
+    q[g*32+t]=(__float2int_rn(a/scale)+8) | ((__float2int_rn(b/scale)+8)<<4);
+}
+template<int B> __device__ void nibble(const unsigned *w,const float *s,const int *x,const float *xs,float *y,int rows,int cols,int activate) {
+    int r=blockIdx.x*4+threadIdx.x/32, lane=threadIdx.x%32;
+    if(r>=rows) return;
+    float acc[B]={};
+    for(int j=lane;j<cols/8;j+=32) {
+        int idx=r*(cols/8)+j;
+        unsigned a=w[idx], lo=__vsub4(a&0x0f0f0f0f,0x08080808), hi=__vsub4((a>>4)&0x0f0f0f0f,0x08080808);
+        float scale=s[idx/8];
+        #pragma unroll
+        for(int b=0;b<B;b++) {
+            int k=b*(cols/8)+j;
+            int v=__dp4a(int(lo),x[2*k],0);
+            v=__dp4a(int(hi),x[2*k+1],v);
+            acc[b]+=float(v)*(scale*xs[k/16]);
+        }
+    }
+    #pragma unroll
+    for(int b=0;b<B;b++) {
+        float dot=warp_sum(acc[b]);
+        if(!lane) y[b*rows+r]=activate?act(dot):dot;
+    }
+}
+#define NIB(B) extern "C" __global__ void nib##B(const unsigned *w,const float *s,const int *x,const float *xs,float *y,int m,int n,int a){ nibble<B>(w,s,x,xs,y,m,n,a); }
+NIB(1)
+NIB(2)
+NIB(4)
+NIB(8)
